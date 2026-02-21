@@ -1,0 +1,518 @@
+---
+title: "Summit Bike Renting NYC"
+author: "Samuele Bonato"
+date: "2024-11-10"
+output: html_document
+---
+
+```{r}
+#import some library:
+library(data.table)
+library(ggmap)
+library(dplyr)
+library(sf)
+library(leaflet)
+library(mapview)
+library(DT)
+library(leaflegend)
+library(leafsync)
+library(tmap)
+
+getwd()
+
+#import the dataset from Kaagle
+WorkFeb <- fread("RentingFebruary.csv")
+WorkJul <- fread("rentingJuly.csv")
+WorkOct <- fread("RentingOctober.csv")
+
+
+#import the datatable  with the spacial coordinate for every quarter
+manhattan<-st_read("manhattan.geojson")
+bronx<-st_read("bronx.geojson")
+queens<-st_read("queens.geojson")
+staten_island<-st_read("staten-island.geojson")
+brooklin<-st_read("brooklyn.geojson")
+```
+```{r,error=TRUE}
+#remove bias from dataset:
+
+#filter the station where the start and end are the same
+WorkFeb <- WorkFeb[WorkFeb$`start station id` != WorkFeb$`end station id`, ]
+WorkJul <- WorkJul[WorkJul$`start station id` != WorkJul$`end station id`, ]
+WorkOct <- WorkOct[WorkOct$`start station id` != WorkOct$`end station id`, ]
+
+#remove tourist from the dataset
+WorkFeb<- WorkFeb[usertype!= "Customer"]
+WorkJul<-WorkJul[usertype!="Customer"]
+WorkOct <-WorkOct[usertype!="Customer"]
+
+#create the variable with the day 
+WorkFeb$day <- format(as.POSIXct(WorkFeb$starttime), "%d")
+WorkJul$day <- format(as.POSIXct(WorkJul$starttime), "%d")
+WorkOct$day <- format(as.POSIXct(WorkOct$starttime), "%d")
+
+# delete the column 'usertype'
+WorkFeb$usertype <-NULL
+WorkJul$usertype <-NULL
+WorkOct$usertype <-NULL
+
+```
+
+```{r,error=TRUE}
+#GETTING THE BOROUGH DATA READY:
+
+#add a column with the name of the borough they belong
+manhattan$borough<-"Manhattan"
+bronx$borough<-"Bronx"
+queens$borough<-"Queens"
+staten_island$borough<-"Staten_Island"
+brooklin$borough<-"Brooklyn"
+
+
+#delete some useless column
+manhattan$cartodb_id<-NULL
+manhattan$created_at<-NULL
+manhattan$updated_at<-NULL
+bronx$created_at<-NULL
+bronx$cartodb_id<-NULL
+bronx$updated_at<-NULL
+queens$created_at<-NULL
+queens$cartodb_id<-NULL
+queens$updated_at<-NULL
+staten_island$created_at<-NULL
+staten_island$cartodb_id<-NULL
+staten_island$updated_at<-NULL
+brooklin$created_at<-NULL
+brooklin$cartodb_id<-NULL
+brooklin$updated_at<-NULL
+
+
+#join all the quarter in one variable
+nyc_quarter<-do.call(rbind,list(brooklin,bronx,queens,manhattan,staten_island))
+
+#fix the coordinate of the quarter (remove duplicate and fix float number)
+nyc_quarter <- st_make_valid(nyc_quarter)
+
+```
+
+
+
+```{r,error=TRUE}
+#preparing quarter data:
+
+
+#create a combiened function to map all the station and after assign the quarter:
+combined_station=rbind(WorkFeb,WorkJul,WorkOct)
+
+#create a function to remove some column:
+ remove_columns <- function(dt, col_names) {
+  dt[, (col_names) := NULL]
+ return(dt)
+ }
+ 
+#create a vector with inside the values of the column to delete
+columns_to_remove <- c("stoptime","starttime","tripduration","start station id","end station id", "gender","birth year","bikeid")
+combined_station<-remove_columns(combined_station,columns_to_remove)
+
+
+#here i create the dataset with all the start and end station with no duplicate inside
+start_station <- combined_station[, .(
+  `start station name`,
+  `start station latitude`,
+  `start station longitude`
+)][!duplicated(`start station name`)]
+
+end_station <- combined_station[, .(
+  `end station name`,
+  `end station latitude`,
+  `end station longitude`
+)][!duplicated(`end station name`)]
+```
+
+
+
+```{r,error=TRUE}
+#this is done to map all the spatial point inside the file, one for end and one for the start
+
+add_start_quarter <- function(renting_data, nyc_quarter) {
+#here i convert the data in spatial data.
+renting_sf <- st_as_sf(renting_data, coords = c("start station longitude", "start station latitude"), crs = st_crs(nyc_quarter))
+  
+  #Spatial Join to determinate the initial point
+  renting_with_quarter <- st_join(renting_sf, nyc_quarter, join = st_within)
+  
+  # Extract the quarter name and add to the original dataset.
+  renting_with_quarter <- renting_with_quarter %>%
+    mutate(start_quarter = .data[["name"]]) %>%
+    st_drop_geometry()  # remove the geometry component for the final output.
+  return(renting_with_quarter)
+}
+
+#same but for end quarter
+add_end_quarter <- function(renting_data, nyc_quarter) {
+renting_sf <- st_as_sf(renting_data, coords = c("end station longitude", "end station latitude"), crs = st_crs(nyc_quarter))
+  renting_with_quarter <- st_join(renting_sf, nyc_quarter, join = st_within)
+  renting_with_quarter <- renting_with_quarter %>%
+    mutate(start_quarter = .data[["name"]]) %>%
+    st_drop_geometry()
+  return(renting_with_quarter)
+}
+
+
+start_station<-add_start_quarter(start_station,nyc_quarter)
+end_station<-add_end_quarter(end_station,nyc_quarter)
+start_station$name<-NULL
+end_station$name<-NULL
+```
+
+
+
+
+```{r,error=TRUE}
+# make the merge beetwen the table to assign the start quarter and station name
+
+WorkFeb<-merge(WorkFeb,start_station,by="start station name")
+setnames(WorkFeb, old = "borough", new = "start_borough")
+WorkFeb<-merge(WorkFeb,end_station,by="end station name")
+setnames(WorkFeb, old = "borough", new = "end_borough")
+setnames(WorkFeb, old = "start_quarter.x", new = "start_quarter")
+setnames(WorkFeb, old = "start_quarter.y", new = "end_quarter")
+
+WorkJul<-merge(WorkJul,start_station,by="start station name")
+setnames(WorkJul, old = "borough", new = "start_borough")
+WorkJul<-merge(WorkJul,end_station,by="end station name")
+setnames(WorkJul, old = "borough", new = "end_borough")
+setnames(WorkJul, old = "start_quarter.x", new = "start_quarter")
+setnames(WorkJul, old = "start_quarter.y", new = "end_quarter")
+
+WorkOct<-merge(WorkOct,start_station,by="start station name")
+setnames(WorkOct, old = "borough", new = "start_borough")
+WorkOct<-merge(WorkOct,end_station,by="end station name")
+setnames(WorkOct, old = "borough", new = "end_borough")
+setnames(WorkOct, old = "start_quarter.x", new = "start_quarter")
+setnames(WorkOct, old = "start_quarter.y", new = "end_quarter")
+
+#vector to remove column that i do not need anymore
+remover<-c("start station id","end station id","bikeid","gender","birth year","start_borough","end_borough","tripduration","starttime","stoptime")
+
+WorkFeb<-remove_columns(WorkFeb,remover)
+WorkJul<-remove_columns(WorkJul,remover)
+WorkOct<-remove_columns(WorkOct,remover)
+
+#remove variable and funtion that i do not need
+rm(queens,brooklin,staten_island,bronx,manhattan,start_station,combined_station,end_station,columns_to_remove,remover,add_end_quarter,add_start_quarter)
+```
+
+
+
+
+
+
+
+```{r,error=TRUE}
+
+#trasform the value inside 'geometry' in latitude and longitude taken only the middle point of a quarter
+multipolygon_to_centroid <- function(multipolygon_sf, additional_columns = NULL) {
+  if (!inherits(multipolygon_sf, "sf")) {
+    stop("Input must be an 'sf' object.")
+  }
+  
+  centroids <- st_point_on_surface(multipolygon_sf)
+
+  coords <- st_coordinates(centroids)
+
+  result <- data.frame(
+    longitude = coords[, "X"],
+    latitude = coords[, "Y"]
+  )
+
+  if (!is.null(additional_columns)) {
+    if (!all(additional_columns %in% names(multipolygon_sf))) {
+      stop("Some additional columns are not present in the sf object.")
+    }
+    result <- cbind(result, multipolygon_sf[, additional_columns, drop = FALSE])
+  }
+  
+  return(result)
+}
+#here i make valid the geometry values in nyc_quarter(remove duplicate and invalid mesures)
+nyc_quarter <- st_make_valid(nyc_quarter)
+#take the center of the vector of the values to plot it better.
+nyc_quarter <- multipolygon_to_centroid(nyc_quarter,additional_columns = c("name","borough"))
+nyc_quarter$geometry<-NULL
+nyc_quarter$borough<-NULL
+```
+
+
+```{r,error=TRUE}
+
+#here i assign the station to his quarter.
+WorkFeb<-merge(WorkFeb,nyc_quarter,by.x="start_quarter",by.y="name")
+names(WorkFeb)[names(WorkFeb) == "longitude"] <- "start_quarter_longitude"
+names(WorkFeb)[names(WorkFeb) == "latitude"] <- "start_quarter_latitude"
+WorkFeb<-merge(WorkFeb,nyc_quarter,by.x="end_quarter",by.y="name")
+names(WorkFeb)[names(WorkFeb) == "longitude"] <- "end_quarter_longitude"
+names(WorkFeb)[names(WorkFeb) == "latitude"] <- "end_quarter_latitude"
+
+WorkJul<-merge(WorkJul,nyc_quarter,by.x="start_quarter",by.y="name")
+names(WorkJul)[names(WorkJul) == "longitude"] <- "start_quarter_longitude"
+names(WorkJul)[names(WorkJul) == "latitude"] <- "start_quarter_latitude"
+WorkJul<-merge(WorkJul,nyc_quarter,by.x="end_quarter",by.y="name")
+names(WorkJul)[names(WorkJul) == "longitude"] <- "end_quarter_longitude"
+names(WorkJul)[names(WorkJul) == "latitude"] <- "end_quarter_latitude"
+
+WorkOct<-merge(WorkOct,nyc_quarter,by.x="start_quarter",by.y="name")
+names(WorkOct)[names(WorkOct) == "longitude"] <- "start_quarter_longitude"
+names(WorkOct)[names(WorkOct) == "latitude"] <- "start_quarter_latitude"
+WorkOct<-merge(WorkOct,nyc_quarter,by.x="end_quarter",by.y="name")
+names(WorkOct)[names(WorkOct) == "longitude"] <- "end_quarter_longitude"
+names(WorkOct)[names(WorkOct) == "latitude"] <- "end_quarter_latitude"
+```
+
+```{r,error=TRUE}
+
+# filter my dataframe by removing the value where the quarter of start and end are the same to remove bias
+WorkJul <- WorkJul[WorkJul$`start_quarter` != WorkJul$`end_quarter`, ]
+WorkOct <- WorkOct[WorkOct$`end_quarter`!=WorkOct$`start_quarter`]
+WorkFeb <- WorkFeb[WorkFeb$end_quarter != WorkFeb$start_quarter]
+value_counts_start <- table(WorkJul$start_quarter)
+value_counts_end <- table(WorkJul$end_quarter)
+
+
+#create a vector to call the funtion that delete the column that i do not need anymore(the fuction is created before)
+
+delete<-c("start station name","start station latitude","start station longitude", "end station name", "end station latitude", "end station longitude")
+WorkFeb<-remove_columns(WorkFeb,delete)
+WorkJul<-remove_columns(WorkJul,delete)
+WorkOct<-remove_columns(WorkOct,delete)
+
+```
+
+```{r,error=TRUE}
+#divide the dataframe in two parts, one with the Working days and the other with the other
+Feb_holiday_days <- c(18, 2, 3, 9, 10, 16, 17, 23, 24)
+HolidayFeb <- WorkFeb[WorkFeb$day %in% Feb_holiday_days, ]
+WorkFeb <- WorkFeb[!WorkFeb$day %in% Feb_holiday_days, ]
+
+
+
+Jul_holiday_days <-c(4,6,7,13,14,20,21,27,28)
+HolidayJul <- WorkJul[WorkJul$day %in% Jul_holiday_days, ]
+WorkJul <- WorkJul[!WorkJul$day %in% Jul_holiday_days, ]
+
+
+Oct_holiday_days <-c(14,5,6,12,13,19,20,26,27)
+HolidayOct <- WorkOct[WorkOct$day %in% Oct_holiday_days, ]
+WorkOct <- WorkOct[!WorkOct$day %in% Oct_holiday_days, ]
+```
+
+
+
+
+
+```{r,error=TRUE}
+
+#function to summarise the trip to plot it
+
+process_trip_data <- function(data) {
+  data %>%
+   #creating the trip data by concatenating start and and quarter.
+    mutate(trip = paste(start_quarter, end_quarter, sep = "-")) %>%
+    # Group trip and geografical data in a column to summarise the trip
+    group_by(trip,                         
+             start_quarter, end_quarter,   
+             start_quarter_longitude,      
+             start_quarter_latitude,       
+             end_quarter_longitude,        
+             end_quarter_latitude) %>%     
+    #
+    summarise(count = n(),                 
+              .groups = "drop")
+}
+
+WorkFebTrip <- process_trip_data(WorkFeb)
+HoliFebTrip <- process_trip_data(HolidayFeb)
+
+WorkJulTrip <- process_trip_data(WorkJul)
+HoliJulTrip <- process_trip_data(HolidayJul)
+
+WorkOctTrip <- process_trip_data(WorkOct)
+HoliOctTrip <- process_trip_data(HolidayOct)
+
+
+
+#remove some variable that i do not need anymore:
+rm(HolidayFeb,HolidayJul,HolidayOct,WorkFeb,WorkJul,WorkOct,delete,multipolygon_to_centroid,Feb_holiday_days,Jul_holiday_days,Oct_holiday_days,value_counts_end,value_counts_start,remove_columns,nyc_quarter)
+```
+
+
+
+
+
+```{r,error=TRUE}
+#before i reorder the table and then i keep only the first 30(arbitrary number)
+WorkFebTrip <- WorkFebTrip %>%
+  arrange(desc(count)) %>%  
+  slice_head(n = 30)  
+HoliFebTrip <- HoliFebTrip %>%
+  arrange(desc(count)) %>%  
+  slice_head(n = 30)
+ 
+
+ WorkJulTrip <- WorkJulTrip %>%
+  arrange(desc(count)) %>%  
+  slice_head(n = 30) 
+ HoliJulTrip <- HoliJulTrip %>%
+  arrange(desc(count)) %>%  
+  slice_head(n = 30) 
+ 
+ 
+WorkOctTrip <- WorkOctTrip %>%
+  arrange(desc(count)) %>%  
+  slice_head(n = 30) 
+ HoliOctTrip <- HoliOctTrip %>%
+  arrange(desc(count)) %>%  
+  slice_head(n = 30) 
+
+
+
+
+
+
+#create the custom palette 
+ custom_palette <- c("#00FFFF","#7FFF00", "#FF3030", "#B23AEE","#0000EE", "#030303")
+ 
+#create the palette for every graph:
+Feb_Work_palette <- colorNumeric(palette = custom_palette, domain = WorkFebTrip$count)
+Feb_Holi_palette <- colorNumeric(palette = custom_palette, domain = HoliFebTrip$count)
+
+
+Jul_Work_palette<- colorNumeric(palette = custom_palette, domain = WorkJulTrip$count)
+Jul_Holi_palette <- colorNumeric(palette = custom_palette, domain = HoliJulTrip$count)
+
+
+Oct_Work_palette <- colorNumeric(palette = custom_palette, domain = WorkOctTrip$count)
+Oct_Holi_palette <- colorNumeric(palette = custom_palette, domain = HoliOctTrip$count)
+
+
+
+```
+
+
+
+
+
+
+```{r,error=TRUE}
+
+# create the triangle icon for the graph
+triangle_icon <- makeIcon(
+  iconUrl = "triangle.png", 
+  iconWidth = 30, 
+  iconHeight = 30,
+  iconAnchorX = 15, 
+  iconAnchorY = 15,
+)
+
+#function to create the map: 
+create_trip_map <- function(data, color_palette, title) {
+  
+# Base map in black and white
+trip_map <- leaflet(options = leafletOptions(zoomControl = FALSE)) %>% # disable zoom controls
+  addProviderTiles("CartoDB.Positron") %>%
+  addControl(
+    html = paste("<div class='leaflet-title'>", title, "</div>"),
+    position = "topleft"
+  )
+  
+  for (i in nrow(data):1) { # Loop to add all the stations from the dataframe
+    trip_map <- trip_map %>%
+      addPolylines(
+        lng = c(data$start_quarter_longitude[i], data$end_quarter_longitude[i]),
+        lat = c(data$start_quarter_latitude[i], data$end_quarter_latitude[i]),
+        color = color_palette(data$count[i]),
+        weight = 4,  
+        popup = paste0(
+          "<b>Trip Name:</b> ", data$trip[i], "<br>",
+          "<b>Count:</b> ", data$count[i], "<br>"
+        )
+      ) %>% #add the clickable marker for the Triangle
+      addMarkers(
+        lng = data$end_quarter_longitude[i],
+        lat = data$end_quarter_latitude[i],
+        icon = triangle_icon,
+        popup = paste0("End of Trip: ", data$trip[i])
+      ) %>%
+      addCircleMarkers( #add the clickable marker for the circle
+        lng = data$start_quarter_longitude[i],
+        lat = data$start_quarter_latitude[i],
+        radius = 6,
+        color = "#030303",
+        fillOpacity = 1,
+        stroke = FALSE,
+        popup = paste0("Start of Trip: ", data$trip[i])
+      )
+  }
+  
+  # Add the legends to the map
+  trip_map <- trip_map %>%
+    addLegend(
+      "bottomleft",
+      pal = color_palette,
+      values = data$count,
+      title = "Trip Count",
+      labFormat = labelFormat(digits = 0),
+      opacity = 1
+    ) %>%
+    addLegendFactor(
+      values = "Start",
+      pal = colorFactor(palette = "black", domain = NULL),
+      shape = 'circle',
+      fillOpacity = 1,
+      opacity = 1,
+      position = 'bottomright',
+      group = 'Polygons'
+    )%>%
+  addLegendFactor(
+      values = "End",
+      pal = colorFactor(palette = "black", domain = NULL),
+      shape = 'triangle',
+      fillOpacity = 0,
+      opacity = 1,
+      position = 'bottomright',
+      group = 'Polygons'
+    )
+  
+  # Return only the map
+  return(trip_map)
+}
+
+
+```
+
+```{r,error=TRUE}
+# create the map for Frebuary
+Feb_Holi_map <-create_trip_map(HoliFebTrip,Feb_Holi_palette,"Holiday February")
+Feb_Work_map <-create_trip_map(WorkFebTrip,Feb_Work_palette,"Working February")
+#create the map for July
+Jul_Holi_map <-create_trip_map(HoliJulTrip,Jul_Holi_palette,"Holiday July")
+Jul_Work_map <-create_trip_map(WorkJulTrip,Jul_Work_palette,"Working July")
+# create the map for October
+OCt_Holi_map <-create_trip_map(HoliOctTrip,Oct_Holi_palette,"Holiday October")
+Oct_Work_map <-create_trip_map(WorkOctTrip,Oct_Work_palette,"Working October")
+
+```
+
+ 
+ 
+ 
+```{r,error=TRUE}
+sync(Oct_Work_map,Jul_Work_map,Feb_Work_map)
+```
+
+```{r,error=TRUE}
+sync(
+Feb_Holi_map,
+     Jul_Holi_map,
+     OCt_Holi_map)
+```
